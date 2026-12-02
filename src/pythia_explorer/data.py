@@ -86,6 +86,7 @@ def load_saved_dataset(path):
     with Path(path).open("r", encoding="utf-8") as f:
         return [
             {
+                "sequence_id": row["sequence_id"],
                 "text": row["text"],
                 "source": row["source"],
             }

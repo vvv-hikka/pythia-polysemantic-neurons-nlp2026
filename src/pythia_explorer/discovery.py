@@ -76,7 +76,16 @@ class StreamingActivationAccumulator:
         s["max"] = torch.maximum(
             s["max"], valid_values.max(dim=0).values
         )
+        s["min"] = torch.minimum(
+            s.setdefault("min", torch.full(
+                (n_neurons,), float("inf"), dtype=torch.float32
+            )),
+            valid_values.min(dim=0).values,
+        )
         s["positive"] += (valid_values > 0).sum(dim=0)
+        s["negative"] = s.setdefault(
+            "negative", torch.zeros(n_neurons, dtype=torch.int64)
+        ) + (valid_values < 0).sum(dim=0)
         s["count"] += valid_values.shape[0]
 
         # Find the top-K positions in this batch for every neuron.
@@ -137,9 +146,19 @@ class StreamingActivationAccumulator:
             "neuron": range(self.n_neurons),
             "mean": mean.numpy(),
             "std": std.numpy(),
+            "min": s.get(
+                "min",
+                torch.full((self.n_neurons,), float("nan"))
+            ).numpy(),
             "max": s["max"].numpy(),
             "positive_fraction": (
                 s["positive"].double() / count
+            ).numpy(),
+            "negative_fraction": (
+                s.get(
+                    "negative",
+                    torch.zeros(self.n_neurons, dtype=torch.int64),
+                ).double() / count
             ).numpy(),
             "token_count": count,
         })
@@ -189,11 +208,19 @@ class StreamingActivationAccumulator:
 
         self.state = state_dict["state"]
 
-    def save_results(self, output_dir):
+    def save_results(self, output_dir, activation_name=None):
         output_dir = Path(output_dir)
 
-        stats_dir = output_dir / "statistics"
-        contexts_dir = output_dir / "top_contexts"
+        stats_dir = output_dir / (
+            "statistics"
+            if activation_name is None
+            else f"{activation_name}_statistics"
+        )
+        contexts_dir = output_dir / (
+            "top_contexts"
+            if activation_name is None
+            else f"{activation_name}_top_contexts"
+        )
 
         stats_dir.mkdir(parents=True, exist_ok=True)
         contexts_dir.mkdir(parents=True, exist_ok=True)

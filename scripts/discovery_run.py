@@ -1,7 +1,9 @@
 
 import argparse
+import hashlib
 import json
 import os
+import time
 from pathlib import Path
 
 import torch
@@ -26,7 +28,14 @@ def save_checkpoint(path, accumulator, next_batch_idx):
 
     torch.save({
         "next_batch_idx": next_batch_idx,
-        "accumulator": accumulator.state_dict(),
+        "accumulator": (
+            accumulator.state_dict()
+            if hasattr(accumulator, "state_dict")
+            else {
+                name: item.state_dict()
+                for name, item in accumulator.items()
+            }
+        ),
     }, temp_path)
 
     os.replace(temp_path, path)
@@ -39,7 +48,12 @@ def load_checkpoint(path, accumulator):
         weights_only=False,
     )
 
-    accumulator.load_state_dict(checkpoint["accumulator"])
+    if isinstance(accumulator, dict):
+        saved = checkpoint["accumulator"]
+        for name, item in accumulator.items():
+            item.load_state_dict(saved[name])
+    else:
+        accumulator.load_state_dict(checkpoint["accumulator"])
     return checkpoint["next_batch_idx"]
 
 
@@ -52,12 +66,24 @@ def run_discovery(
     checkpoint_every=25,
     seed=42,
     resume=True,
+    activation_types=("post", "pre"),
 ):
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    log_dir = output_dir / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
 
-    dataset_path = output_dir / "dataset.jsonl"
+    dataset_dir = output_dir / "dataset"
+    dataset_dir.mkdir(parents=True, exist_ok=True)
+    dataset_path = dataset_dir / "discovery_sample.jsonl"
+    manifest_path = dataset_dir / "dataset_manifest.json"
     checkpoint_path = output_dir / "checkpoints" / "latest.pt"
+    activation_types = tuple(dict.fromkeys(activation_types))
+    invalid_types = set(activation_types) - {"pre", "post"}
+    if invalid_types:
+        raise ValueError(
+            f"Unsupported activation types: {sorted(invalid_types)}"
+        )
 
     # --------------------------------------------------
     # 1. Dataset
@@ -78,9 +104,11 @@ def run_discovery(
 
     dataset_info = {
         "dataset": "EleutherAI/pile_val_test",
+        "revision": "main",
         "split": "validation",
         "n_documents": len(records),
         "seed": seed,
+        "min_chars": 200,
         "sampling": "document-level reservoir sampling",
         "sources": {},
     }
@@ -91,8 +119,24 @@ def run_discovery(
             dataset_info["sources"].get(source, 0) + 1
         )
 
-    with (output_dir / "dataset_info.json").open("w") as f:
-        json.dump(dataset_info, f, indent=2)
+    canonical = "".join(
+        json.dumps(
+            {
+                "sequence_id": record["sequence_id"],
+                "text": record["text"],
+                "source": record["source"],
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        ) + "\n"
+        for record in records
+    )
+    dataset_info["sha256"] = hashlib.sha256(
+        canonical.encode("utf-8")
+    ).hexdigest()
+
+    with manifest_path.open("w", encoding="utf-8") as f:
+        json.dump(dataset_info, f, indent=2, ensure_ascii=False)
 
     # --------------------------------------------------
     # 2. Model
@@ -100,9 +144,6 @@ def run_discovery(
 
     config = load_config()
     model, tokenizer = load_model(config.model)
-
-    if not torch.cuda.is_available():
-        raise RuntimeError("CUDA GPU is not available.")
 
     model.eval()
 
@@ -123,6 +164,7 @@ def run_discovery(
         "top_k": top_k,
         "seed": seed,
         "dataset": "EleutherAI/pile_val_test:validation",
+        "activation_types": list(activation_types),
     }
 
     run_info["n_documents"] = len(texts)
@@ -139,9 +181,6 @@ def run_discovery(
                 "Use the original configuration or choose a new output directory."
             )
 
-    with run_config_path.open("w") as f:
-        json.dump(run_info, f, indent=2)
-
     with (output_dir / "run_config.json").open("w") as f:
         json.dump(run_info, f, indent=2)
 
@@ -149,11 +188,14 @@ def run_discovery(
     # 3. Accumulator and resume
     # --------------------------------------------------
 
-    accumulator = StreamingActivationAccumulator(
-        layers=layers,
-        n_neurons=n_neurons,
-        top_k=top_k,
-    )
+    accumulators = {
+        activation_type: StreamingActivationAccumulator(
+            layers=layers,
+            n_neurons=n_neurons,
+            top_k=top_k,
+        )
+        for activation_type in activation_types
+    }
 
     start_batch_idx = 0
 
@@ -161,18 +203,25 @@ def run_discovery(
         print("Restoring previous checkpoint...")
         start_batch_idx = load_checkpoint(
             checkpoint_path,
-            accumulator,
+            accumulators,
         )
 
         print(f"Resuming from batch {start_batch_idx}")
 
     start_sequence_idx = start_batch_idx * batch_size
-    remaining_texts = texts[start_sequence_idx:]
+    remaining_records = records[start_sequence_idx:]
+    remaining_texts = [
+        record["text"] for record in remaining_records
+    ]
 
     if not remaining_texts:
         print("All batches have already been processed.")
-        accumulator.save_results(output_dir)
-        return accumulator
+        for activation_type, accumulator in accumulators.items():
+            accumulator.save_results(
+                output_dir,
+                activation_name=activation_type,
+            )
+        return accumulators
 
     # --------------------------------------------------
     # 4. Activation extraction
@@ -185,45 +234,60 @@ def run_discovery(
         layers=layers,
         batch_size=batch_size,
         max_length=max_length,
-        activation_types=("post",),
     )
+
+    started_at = time.time()
+    next_batch_idx = start_batch_idx
 
     for local_batch_idx, batch in enumerate(batches):
         global_batch_idx = start_batch_idx + local_batch_idx
-
-        batch_texts = batch["texts"]
-        batch_size_actual = len(batch_texts)
-
-        sequence_ids = torch.arange(
-            start_sequence_idx + local_batch_idx * batch_size,
-            start_sequence_idx + local_batch_idx * batch_size
-                + batch_size_actual,
+        record_offset = local_batch_idx * batch_size
+        batch_records = remaining_records[
+            record_offset:record_offset + batch_size
+        ]
+        sequence_ids = torch.tensor(
+            [
+                record["sequence_id"]
+                for record in batch_records
+            ],
+            dtype=torch.long,
         )
 
         for layer in layers:
-            activations = batch["activations"][layer]["post"]
-
-            accumulator.update(
-                layer=layer,
-                activations=activations,
-                attention_mask=batch["attention_mask"],
-                sequence_ids=sequence_ids,
-            )
+            for activation_type in activation_types:
+                accumulators[activation_type].update(
+                    layer=layer,
+                    activations=batch["activations"][layer][activation_type],
+                    attention_mask=batch["attention_mask"],
+                    sequence_ids=sequence_ids,
+                )
 
         next_batch_idx = global_batch_idx + 1
 
         if next_batch_idx % checkpoint_every == 0:
             save_checkpoint(
                 checkpoint_path,
-                accumulator,
+                accumulators,
                 next_batch_idx,
             )
 
         if next_batch_idx % 10 == 0:
-            processed = min(
-                next_batch_idx * batch_size,
-                len(texts),
-            )
+            processed = min(next_batch_idx * batch_size, len(texts))
+            elapsed = time.time() - started_at
+            progress = {
+                "status": "running",
+                "processed_documents": processed,
+                "total_documents": len(texts),
+                "batch_index": next_batch_idx,
+                "elapsed_seconds": elapsed,
+                "documents_per_second": (
+                    processed / elapsed if elapsed > 0 else 0.0
+                ),
+            }
+            with (log_dir / "progress.json").open(
+                "w", encoding="utf-8"
+            ) as f:
+                json.dump(progress, f, indent=2)
             print(
                 f"Processed {processed}/{len(texts)} documents "
                 f"({100 * processed / len(texts):.1f}%)"
@@ -235,16 +299,35 @@ def run_discovery(
 
     save_checkpoint(
         checkpoint_path,
-        accumulator,
+        accumulators,
         next_batch_idx,
     )
 
-    accumulator.save_results(output_dir)
+    for activation_type, accumulator in accumulators.items():
+        accumulator.save_results(
+            output_dir,
+            activation_name=(
+                None
+                if activation_type == "post"
+                else "pre"
+            ),
+        )
+    final_progress = {
+        "status": "completed",
+        "processed_documents": len(texts),
+        "total_documents": len(texts),
+        "batch_index": next_batch_idx,
+        "elapsed_seconds": time.time() - started_at,
+    }
+    with (log_dir / "progress.json").open(
+        "w", encoding="utf-8"
+    ) as f:
+        json.dump(final_progress, f, indent=2)
 
     print("Discovery run completed.")
     print("Results saved to:", output_dir)
 
-    return accumulator
+    return accumulators
 
 
 if __name__ == "__main__":
@@ -260,6 +343,12 @@ if __name__ == "__main__":
     parser.add_argument("--top-k", type=int, default=20)
     parser.add_argument("--checkpoint-every", type=int, default=25)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--activation-types",
+        nargs="+",
+        choices=("pre", "post"),
+        default=["post", "pre"],
+    )
     parser.add_argument("--no-resume", action="store_true")
 
     args = parser.parse_args()
@@ -273,4 +362,5 @@ if __name__ == "__main__":
         checkpoint_every=args.checkpoint_every,
         seed=args.seed,
         resume=not args.no_resume,
+        activation_types=args.activation_types,
     )
