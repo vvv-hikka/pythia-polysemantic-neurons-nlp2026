@@ -1,0 +1,17 @@
+model:
+  name: "EleutherAI/pythia-160m"
+  checkpoint_step: 143000
+  device: "auto"
+  cache_dir: null
+
+experiment:
+  layers: [3, 5, 7]
+  max_length: 128
+  batch_size: 8
+
+paths:
+  input_data: "data/input"
+  processed_data: "data/processed"
+  activations: "artifacts/activations"
+  figures: "artifacts/figures"
+  logs: "artifacts/logs"
