@@ -56,17 +56,17 @@ class HookManager:
 
         return names
 
-    def clear(self):
-        """Remove all registered hooks and clear captured tensors."""
+    def __enter__(self):
+        return self
 
+    def remove_hooks(self):
         for handle in self.handles:
             handle.remove()
 
         self.handles.clear()
+
+    def reset(self):
         self.activations.clear()
 
-    def __enter__(self):
-        return self
-
     def __exit__(self, exc_type, exc_value, traceback):
-        self.clear()
+        self.remove_hooks()
