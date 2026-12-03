@@ -11,7 +11,7 @@ PILE_SPLIT = "validation"
 
 
 def load_pile_validation(
-    n_texts=20_000,
+    n_texts=20000,
     seed=42,
     min_chars=200,
 ):
