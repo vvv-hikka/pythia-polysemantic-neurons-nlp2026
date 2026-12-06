@@ -1,0 +1,1 @@
+We will investigate whether, when a neuron in Pythia-160M appears polysemantic, its multiple "meanings" form a semantically local cluster that grows over training (recursive generalization), or an arbitrary set of unrelated features (superposition).
