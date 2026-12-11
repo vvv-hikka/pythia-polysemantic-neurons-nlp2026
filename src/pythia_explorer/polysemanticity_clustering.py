@@ -15,6 +15,7 @@ import pandas as pd
 from scipy.cluster.hierarchy import fcluster, linkage
 from scipy.spatial.distance import squareform
 from sklearn.metrics.pairwise import cosine_distances
+from sklearn.metrics import silhouette_score
 
 
 def cluster_one_neuron(
