@@ -11,6 +11,7 @@ import torch
 from tqdm.auto import tqdm
 from sklearn.metrics import silhouette_score
 from sentence_transformers import SentenceTransformer
+from transformers import AutoTokenizer
 
 from .config import ModelConfig
 from .model_loader import load_model
@@ -129,9 +130,13 @@ def stage_inputs(root, cfg, records, stats, tops, step, top_k):
         t = tops[l].copy()
         t = t[t.activation > 0]
         t.to_parquet(root/'top_contexts'/f'layer_{l:02d}.parquet', index=False)
-        m = t.neuron.map(s.set_index('neuron')['max'])
-        sids.update(t.loc[t.activation >= .6*m, 'sequence_id'].tolist())
+        # Keep every positive top-K position; let the repository apply its
+        # own activation threshold exactly once.
+        sids.update(t['sequence_id'].tolist())
     (root/'run_config.json').write_text(json.dumps({**cfg, 'checkpoint_step':step, 'top_k':top_k, 'layers':list(stats)}))
+    missing = sids - {row['sequence_id'] for row in records}
+    if missing:
+        raise ValueError(f'Top-K sequence IDs absent from source dataset: {sorted(missing)[:10]}')
     with (root/'dataset'/'discovery_sample.jsonl').open('w', encoding='utf-8') as f:
         for row in records:
             if row['sequence_id'] in sids:
@@ -143,7 +148,7 @@ def run_context_history(discovery_dir, output_dir='artifacts/context_history_ref
                         neurons=None, steps=None, limit_docs=None, batch_size=8, top_k=100,
                         min_size=3, neuron_threshold=.75, context_threshold=.45,
                         device='auto', encoder_device='cpu', cache_dir=None,
-                        reuse_final_discovery=False, save_embeddings=False):
+                        reuse_final_discovery=False, save_embeddings=False, resume=False):
     """Run from a notebook; returns history, contexts, fixed contexts, retention.
 
     neurons: optional [(layer, neuron), ...]; otherwise every 60th neuron.
@@ -181,8 +186,60 @@ def run_context_history(discovery_dir, output_dir='artifacts/context_history_ref
                     device=device, encoder_device=encoder_device, context_window=48,
                     activation_threshold=.6, alignment_threshold=.7, silhouette_threshold=.15,
                     reuse_final_discovery=reuse_final_discovery, discovery_dir=str(discovery_dir), neurons=pairs)
-    (out/'run_config.json').write_text(json.dumps(manifest,indent=2))
+    completed = set()
+    if resume:
+        previous = json.loads((out/'run_config.json').read_text())
+        # Compare all settings except hardware/cache-independent execution choices.
+        for key in manifest:
+            if key not in {'device', 'encoder_device', 'batch_size'} and previous.get(key) != json.loads(json.dumps(manifest[key])):
+                raise ValueError(f'Resume configuration mismatch: {key}')
+        history = pd.read_csv(out/'history.csv')
+        contexts = pd.read_csv(out/'contexts.csv', keep_default_na=False)
+        fixed_df = pd.read_csv(out/'fixed_contexts.csv')
+        retention = pd.read_csv(out/'context_retention.csv')
+        final_rows = history[history.step == final]
+        if final_rows.empty:
+            raise ValueError('Resume requires completed final checkpoint')
+        pairs = [(int(r.layer), int(r.neuron)) for r in final_rows.itertuples() if r.state == 'different_contexts']
+        completed = set(history.step.astype(int))
+        if not completed <= set(manifest['steps']):
+            raise ValueError('Unexpected saved checkpoints')
+        if history.duplicated(['step','layer','neuron']).any():
+            raise ValueError('Duplicate saved neuron rows')
+        for step in completed - {final}:
+            rows = history[history.step == step]
+            if set(zip(rows.layer, rows.neuron)) != set(pairs):
+                raise ValueError(f'Incomplete checkpoint {step}; inspect saved CSVs')
+        for l,n in pairs:
+            fixed[l,n] = defaultdict(list)
+            groups[l,n] = {}
+        for r in fixed_df[fixed_df.step == final].itertuples():
+            pair = (int(r.layer), int(r.neuron))
+            sid,t = int(r.sequence_id),int(r.token_position)
+            fixed[pair][sid].append(t)
+            groups[pair][sid,t] = int(r.final_context_cluster)
+        if any(not groups[p] for p in pairs):
+            raise ValueError('Missing fixed final contexts')
+        for step in completed:
+            expected = {(l,n,sid,t) for (l,n), g in groups.items() for sid,t in g}
+            rows = fixed_df[fixed_df.step == step]
+            if set(zip(rows.layer,rows.neuron,rows.sequence_id,rows.token_position)) != expected or len(rows) != len(expected):
+                raise ValueError(f'Incomplete fixed contexts at checkpoint {step}')
+        if not set(contexts.step.astype(int)) <= completed:
+            raise ValueError('Saved contexts contain uncommitted checkpoint')
+        summary = history.to_dict('records')
+        examples = contexts.to_dict('records')
+        probe_rows = fixed_df.to_dict('records')
+        tok = AutoTokenizer.from_pretrained(name, revision=f'step{final}', cache_dir=cache_dir)
+        tok.padding_side = 'right'
+        if tok.pad_token is None:
+            tok.pad_token = tok.eos_token
+        print(f'Resuming; completed checkpoints: {sorted(completed)}; tracked neurons: {len(pairs)}', flush=True)
+    else:
+        (out/'run_config.json').write_text(json.dumps(manifest,indent=2))
     for step in manifest['steps']:
+        if step in completed:
+            continue
         if pairs == []:
             break
         model, checkpoint_tok = load_model(ModelConfig(name=name, checkpoint_step=step, device=device, cache_dir=cache_dir))
