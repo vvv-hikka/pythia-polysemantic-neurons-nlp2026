@@ -165,7 +165,7 @@ def extract_neuron_embeddings(
     max_examples: int = 100,
     max_length: int = 256,
     batch_size: int = 16,
-    context_window: int = 20,
+    context_window: int = 50,
     strict_top_k: bool = True,
 ) -> pd.DataFrame:
     """
@@ -299,9 +299,18 @@ def extract_neuron_embeddings(
                         left = max(0, pos - context_window)
                         right = min(valid_length, pos + context_window + 1)
                         context_ids = token_ids[left:right]
-                        local_context = tokenizer.decode(
-                            context_ids,
-                            skip_special_tokens=False,
+                        context_before = tokenizer.decode(
+                            token_ids[left:pos],
+                            clean_up_tokenization_spaces=False,
+                        )
+
+                        context_target = tokenizer.decode(
+                            [token_ids[pos]],
+                            clean_up_tokenization_spaces=False,
+                        )
+
+                        context_after = tokenizer.decode(
+                            token_ids[pos + 1:right],
                             clean_up_tokenization_spaces=False,
                         )
 
@@ -321,7 +330,9 @@ def extract_neuron_embeddings(
                                 skip_special_tokens=False,
                                 clean_up_tokenization_spaces=False,
                             ),
-                            "context": local_context,
+                            "context_before": context_before,
+                            "context_target": context_target,
+                            "context_after": context_after,
                             "document_text": record["text"],
                         })
 

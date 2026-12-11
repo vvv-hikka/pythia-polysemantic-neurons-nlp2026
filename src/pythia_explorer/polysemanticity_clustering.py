@@ -57,6 +57,75 @@ def cluster_one_neuron(
     )
     return labels.astype(int), distances, tree
 
+def calculate_cluster_diagnostics(
+    distances: np.ndarray,
+    labels: np.ndarray,
+) -> dict:
+    """
+    Calculate structural diagnostics for a clustering result.
+
+    These metrics describe geometric cluster structure.
+    They do NOT establish semantic polysemanticity.
+    """
+    labels = np.asarray(labels)
+    distances = np.asarray(distances)
+
+    n = len(labels)
+    unique_labels, counts = np.unique(labels, return_counts=True)
+    n_clusters = len(unique_labels)
+
+    # Cluster size statistics
+    largest_cluster_fraction = float(counts.max() / n)
+    singleton_count = int(np.sum(counts == 1))
+
+    probabilities = counts / n
+    entropy = float(
+        -np.sum(probabilities * np.log(probabilities + 1e-12))
+    )
+    normalized_entropy = (
+        float(entropy / np.log(n_clusters))
+        if n_clusters > 1 else 0.0
+    )
+
+    # Within- and between-cluster distances
+    same_cluster = labels[:, None] == labels[None, :]
+    upper_triangle = np.triu(np.ones((n, n), dtype=bool), k=1)
+
+    intra = distances[same_cluster & upper_triangle]
+    inter = distances[(~same_cluster) & upper_triangle]
+
+    mean_intra = float(intra.mean()) if len(intra) else np.nan
+    mean_inter = float(inter.mean()) if len(inter) else np.nan
+
+    # Silhouette score using the precomputed cosine distances
+    if 2 <= n_clusters <= n - 1:
+        try:
+            silhouette = float(
+                silhouette_score(
+                    distances,
+                    labels,
+                    metric="precomputed",
+                )
+            )
+        except ValueError:
+            silhouette = np.nan
+    else:
+        silhouette = np.nan
+
+    return {
+        "largest_cluster_fraction": largest_cluster_fraction,
+        "singleton_count": singleton_count,
+        "singleton_fraction": float(singleton_count / n),
+        "cluster_size_distribution": json.dumps(
+            sorted(counts.tolist(), reverse=True)
+        ),
+        "cluster_size_entropy": entropy,
+        "normalized_cluster_size_entropy": normalized_entropy,
+        "mean_intra_cluster_distance": mean_intra,
+        "mean_inter_cluster_distance": mean_inter,
+        "silhouette_score": silhouette,
+    }
+
 
 def cluster_embedding_directory(
     embeddings_dir: str | Path,
@@ -86,6 +155,11 @@ def cluster_embedding_directory(
             linkage_method=linkage_method,
         )
 
+        diagnostics = calculate_cluster_diagnostics(
+            distances,
+            labels,
+        )
+
         layer = int(metadata[0]["layer"])
         neuron = int(metadata[0]["neuron"])
 
@@ -106,17 +180,24 @@ def cluster_embedding_directory(
             )
 
         upper = distances[np.triu_indices(len(distances), k=1)]
-        summary_rows.append({
+        summary_row = {
             "layer": layer,
             "neuron": neuron,
             "n_examples": len(metadata),
             "cluster_count": int(len(np.unique(labels))),
-            "mean_pairwise_cosine_distance": float(upper.mean()) if len(upper) else 0.0,
-            "median_pairwise_cosine_distance": float(np.median(upper)) if len(upper) else 0.0,
+            "mean_pairwise_cosine_distance": (
+                float(upper.mean()) if len(upper) else 0.0
+            ),
+            "median_pairwise_cosine_distance": (
+                float(np.median(upper)) if len(upper) else 0.0
+            ),
             "distance_threshold": float(distance_threshold),
             "linkage_method": linkage_method,
             "embedding_file": path.name,
-        })
+        }
+
+        summary_row.update(diagnostics)
+        summary_rows.append(summary_row)
 
     summary = pd.DataFrame(summary_rows).sort_values(
         ["layer", "cluster_count", "neuron"],
