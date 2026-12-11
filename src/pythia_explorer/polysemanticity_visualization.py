@@ -19,6 +19,7 @@ import numpy as np
 import pandas as pd
 from scipy.cluster.hierarchy import dendrogram
 from sklearn.manifold import MDS
+import seaborn as sns
 
 
 def _load_neuron_data(embeddings_dir: Path, clustering_dir: Path, layer: int, neuron: int):
@@ -82,8 +83,21 @@ def plot_neuron_analysis(
     # 2. Dendrogram.
     if tree is not None:
         fig, ax = plt.subplots(figsize=(10, 4))
-        dendrogram(tree, ax=ax, no_labels=True, color_threshold=0.75)
-        ax.axhline(0.75, linestyle="--", linewidth=1, label="distance threshold = 0.75")
+        threshold = float(contexts["distance_threshold"].iloc[0])
+
+        dendrogram(
+            tree,
+            ax=ax,
+            no_labels=True,
+            color_threshold=threshold,
+        )
+
+        ax.axhline(
+            threshold,
+            linestyle="--",
+            linewidth=1,
+            label=f"distance threshold = {threshold:.2f}",
+        )
         ax.set_title(f"Layer {layer}, neuron {neuron}: hierarchical clustering")
         ax.set_ylabel("Cosine distance")
         ax.legend()
@@ -137,7 +151,12 @@ def plot_neuron_analysis(
                     f"sequence_id={row['sequence_id']} position={row['token_position']} "
                     f"source={row.get('source', '')}\n"
                 )
-                f.write(str(row["context"]).replace("\n", " ") + "\n")
+                context = (
+                    f"{row['context_before']}"
+                    f" **{row['context_target']}** "
+                    f"{row['context_after']}"
+                )
+                f.write(context.replace("\n", " ") + "\n")
 
     return {
         "heatmap": output_dir / f"layer_{layer:02d}_neuron_{neuron:04d}_heatmap.png",
@@ -152,30 +171,144 @@ def plot_cluster_count_comparison(
     output_path: str | Path | None = None,
     show: bool = True,
 ):
+    """
+    Create three readable visualizations:
+    1. Cluster-count distribution across layers.
+    2. Neuron-by-layer heatmap.
+    3. Top neurons ranked by cluster count.
+    """
     clustering_dir = Path(clustering_dir)
-    summary = pd.read_csv(clustering_dir / "cluster_summary.csv")
+    summary = pd.read_csv(
+        clustering_dir / "cluster_summary.csv"
+    )
+
+    required = {"layer", "neuron", "cluster_count"}
+    missing = required - set(summary.columns)
+
+    if missing:
+        raise ValueError(f"Missing columns in cluster summary: {missing}")
+
     summary = summary.sort_values(["layer", "neuron"])
 
-    fig, ax = plt.subplots(figsize=(13, 5))
-    labels = [
-        f"L{int(row.layer)}:N{int(row.neuron)}"
-        for row in summary.itertuples()
-    ]
-    ax.bar(range(len(summary)), summary["cluster_count"])
-    ax.set_xticks(range(len(summary)))
-    ax.set_xticklabels(labels, rotation=90, fontsize=7)
+    # --------------------------------------------------
+    # 1. Distribution across layers
+    # --------------------------------------------------
+    fig, ax = plt.subplots(figsize=(11, 5))
+
+    sns.boxplot(
+        data=summary,
+        x="layer",
+        y="cluster_count",
+        ax=ax,
+        showfliers=False,
+    )
+
+    sns.stripplot(
+        data=summary,
+        x="layer",
+        y="cluster_count",
+        ax=ax,
+        color="black",
+        alpha=0.35,
+        size=3,
+        jitter=0.2,
+    )
+
+    ax.set_title("Distribution of cluster counts across layers")
+    ax.set_xlabel("Layer")
     ax.set_ylabel("Number of clusters")
-    ax.set_title("Neuron-embedding cluster counts")
+    ax.grid(axis="y", alpha=0.25)
+
     fig.tight_layout()
 
     if output_path is None:
         output_path = clustering_dir / "cluster_count_comparison.png"
+
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_path, dpi=180)
+
+    fig.savefig(output_path, dpi=220, bbox_inches="tight")
+
     if show:
         plt.show()
+
     plt.close(fig)
+
+    # --------------------------------------------------
+    # 2. Neuron x layer heatmap
+    # --------------------------------------------------
+    pivot = summary.pivot_table(
+        index="neuron",
+        columns="layer",
+        values="cluster_count",
+        aggfunc="first",
+    )
+
+    fig, ax = plt.subplots(
+        figsize=(12, max(7, len(pivot) * 0.035))
+    )
+
+    sns.heatmap(
+        pivot,
+        cmap="viridis",
+        linewidths=0,
+        cbar_kws={"label": "Number of clusters"},
+        ax=ax,
+    )
+
+    ax.set_title("Neuron-embedding cluster counts")
+    ax.set_xlabel("Layer")
+    ax.set_ylabel("Neuron index")
+
+    fig.tight_layout()
+
+    heatmap_path = (
+        clustering_dir / "neuron_layer_cluster_heatmap.png"
+    )
+    fig.savefig(heatmap_path, dpi=220, bbox_inches="tight")
+
+    if show:
+        plt.show()
+
+    plt.close(fig)
+
+    # --------------------------------------------------
+    # 3. Top neurons
+    # --------------------------------------------------
+    top = summary.sort_values(
+        ["cluster_count", "layer", "neuron"],
+        ascending=[False, True, True],
+    ).head(30).copy()
+
+    top["label"] = top.apply(
+        lambda row: f"L{int(row.layer)} / N{int(row.neuron)}",
+        axis=1,
+    )
+
+    top = top.sort_values("cluster_count")
+
+    fig, ax = plt.subplots(figsize=(10, 9))
+
+    ax.barh(
+        top["label"],
+        top["cluster_count"],
+    )
+
+    ax.set_title("Top 30 neurons by cluster count")
+    ax.set_xlabel("Number of clusters")
+    ax.set_ylabel("Layer / neuron")
+    ax.grid(axis="x", alpha=0.25)
+
+    fig.tight_layout()
+
+    top_path = clustering_dir / "top_clustered_neurons.png"
+    fig.savefig(top_path, dpi=220, bbox_inches="tight")
+
+    if show:
+        plt.show()
+
+    plt.close(fig)
+
     return summary
 
 
